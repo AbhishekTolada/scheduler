@@ -3,9 +3,9 @@ from enum import Enum
 
 from sqlalchemy import (
     Column,
+    DateTime,
     Integer,
     String,
-    DateTime,
     Text,
     Enum as SqlEnum,
     UniqueConstraint,
@@ -26,6 +26,7 @@ class JobStatus(str, Enum):
 
 
 class Job(Base):
+
     __tablename__ = "jobs"
 
     __table_args__ = (
@@ -34,21 +35,10 @@ class Job(Base):
             "candidateId",
             name="uq_job_candidate"
         ),
-
         Index(
             "idx_job_status_schedule",
             "status",
             "scheduledTime"
-        ),
-
-        Index(
-            "idx_job_candidate",
-            "candidateId"
-        ),
-
-        Index(
-            "idx_job_jobid",
-            "jobId"
         ),
     )
 
@@ -66,13 +56,34 @@ class Job(Base):
 
     jobId = Column(
         String(255),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     candidateId = Column(
         String(255),
-        nullable=False
+        nullable=False,
+        index=True
     )
+
+    # ORIGINAL TIMESTAMPS AS RECEIVED
+
+    originalAddedOn = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    originalRequestedTime = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    originalScheduledTime = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    # UTC TIMESTAMPS USED INTERNALLY
 
     addedOn = Column(
         DateTime(timezone=True),
@@ -91,7 +102,8 @@ class Job(Base):
 
     scheduledTime = Column(
         DateTime(timezone=True),
-        nullable=True
+        nullable=True,
+        index=True
     )
 
     scheduledTimezone = Column(
@@ -124,23 +136,17 @@ class Job(Base):
 
     createdAt = Column(
         DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(timezone.utc)
+        default=lambda: datetime.now(
+            timezone.utc
+        )
     )
 
     updatedAt = Column(
         DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc)
-    )
-
-    def __repr__(self):
-        return (
-            f"<Job("
-            f"id={self.id}, "
-            f"jobId='{self.jobId}', "
-            f"candidateId='{self.candidateId}', "
-            f"status='{self.status}'"
-            f")>"
+        default=lambda: datetime.now(
+            timezone.utc
+        ),
+        onupdate=lambda: datetime.now(
+            timezone.utc
         )
+    )

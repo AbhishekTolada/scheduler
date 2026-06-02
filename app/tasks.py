@@ -29,17 +29,29 @@ http_client = httpx.Client(
 )
 
 
+def convert_to_utc(dt):
+    """
+    Convert timezone-aware or naive datetime to UTC.
+    """
+
+    if not dt:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return dt.astimezone(timezone.utc)
+
+
 @celery_app.task(name="app.tasks.fetch_brassring_jobs")
 def fetch_brassring_jobs():
+
     db = SessionLocal()
 
     try:
         logger.info("Fetching jobs from BrassRing API")
 
-        response = http_client.get(
-            settings.BRASSRING_API_URL
-        )
-
+        response = http_client.get(settings.BRASSRING_API_URL)
         response.raise_for_status()
 
         jobs_data = response.json()
@@ -54,63 +66,41 @@ def fetch_brassring_jobs():
             if not job_id or not candidate_id:
                 continue
 
-            scheduled_time = None
+            # ----------------------------
+            # ORIGINAL TIMESTAMPS
+            # ----------------------------
+            original_added_on = parse_datetime(item["addedOn"]) if item.get("addedOn") else None
+            original_requested_time = parse_datetime(item["requestedTime"]) if item.get("requestedTime") else None
+            original_scheduled_time = parse_datetime(item["scheduledTime"]) if item.get("scheduledTime") else None
 
-            if item.get("scheduledTime"):
-                parsed = parse_datetime(
-                    item["scheduledTime"]
-                )
-
-                scheduled_time = (
-                    parsed
-                    if parsed.tzinfo
-                    else parsed.replace(
-                        tzinfo=timezone.utc
-                    )
-                )
-
-            added_on = None
-
-            if item.get("addedOn"):
-                added_on = parse_datetime(
-                    item["addedOn"]
-                )
-
-            requested_time = None
-
-            if item.get("requestedTime"):
-                requested_time = parse_datetime(
-                    item["requestedTime"]
-                )
+            # ----------------------------
+            # UTC CONVERSION
+            # ----------------------------
+            added_on = convert_to_utc(original_added_on)
+            requested_time = convert_to_utc(original_requested_time)
+            scheduled_time = convert_to_utc(original_scheduled_time)
 
             job = Job(
                 clientId=item.get("clientId"),
-
                 jobId=job_id,
-
                 candidateId=candidate_id,
 
-                addedOn=added_on,
+                # original timestamps (as received)
+                originalAddedOn=original_added_on,
+                originalRequestedTime=original_requested_time,
+                originalScheduledTime=original_scheduled_time,
 
+                # UTC timestamps (system use)
+                addedOn=added_on,
                 requestedTime=requested_time,
 
-                requestedTimezone=item.get(
-                    "requestedTimezone"
-                ),
+                requestedTimezone=item.get("requestedTimezone"),
 
                 scheduledTime=scheduled_time,
+                scheduledTimezone=item.get("scheduledTimezone"),
 
-                scheduledTimezone=item.get(
-                    "scheduledTimezone"
-                ),
-
-                jobDescription=item.get(
-                    "jobDescription"
-                ),
-
-                resume=item.get(
-                    "resume"
-                ),
+                jobDescription=item.get("jobDescription"),
+                resume=item.get("resume"),
 
                 status=JobStatus.PENDING
             )
@@ -118,39 +108,28 @@ def fetch_brassring_jobs():
             try:
                 db.add(job)
                 db.commit()
-
                 inserted_count += 1
 
             except IntegrityError:
                 db.rollback()
 
-        logger.info(
-            "Successfully inserted %s new jobs",
-            inserted_count
-        )
+        logger.info("Inserted %s new jobs", inserted_count)
 
     except Exception:
         db.rollback()
-
-        logger.exception(
-            "Error while fetching BrassRing jobs"
-        )
+        logger.exception("Error fetching BrassRing jobs")
 
     finally:
         db.close()
 
 
-@celery_app.task(
-    name="app.tasks.scan_pending_interviews"
-)
+@celery_app.task(name="app.tasks.scan_pending_interviews")
 def scan_pending_interviews():
 
     db = SessionLocal()
 
     try:
-        now = datetime.now(
-            timezone.utc
-        )
+        now = datetime.now(timezone.utc)
 
         jobs = (
             db.query(Job)
@@ -159,9 +138,7 @@ def scan_pending_interviews():
                 Job.scheduledTime.isnot(None),
                 Job.scheduledTime <= now
             )
-            .with_for_update(
-                skip_locked=True
-            )
+            .with_for_update(skip_locked=True)
             .all()
         )
 
@@ -174,21 +151,13 @@ def scan_pending_interviews():
         db.commit()
 
         for job in jobs:
-            process_interview.delay(
-                job.id
-            )
+            process_interview.delay(job.id)
 
-        logger.info(
-            "Queued %s jobs for processing",
-            len(jobs)
-        )
+        logger.info("Queued %s jobs for processing", len(jobs))
 
     except Exception:
         db.rollback()
-
-        logger.exception(
-            "Error scanning pending jobs"
-        )
+        logger.exception("Error scanning pending interviews")
 
     finally:
         db.close()
@@ -201,68 +170,46 @@ def scan_pending_interviews():
     retry_jitter=True,
     name="app.tasks.process_interview"
 )
-def process_interview(
-    self,
-    job_id: int
-):
+def process_interview(self, job_id: int):
+
     db = SessionLocal()
 
     try:
-
         job = (
             db.query(Job)
-            .filter(
-                Job.id == job_id
-            )
+            .filter(Job.id == job_id)
             .with_for_update()
             .first()
         )
 
         if not job:
-            logger.warning(
-                "Job %s not found",
-                job_id
-            )
             return
 
-        if job.status in (
-            JobStatus.COMPLETED,
-            JobStatus.FAILED
-        ):
+        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED):
             return
 
         job.status = JobStatus.PROCESSING
-
         db.commit()
 
         payload = {
-            "candidateId":
-                job.candidateId,
+            "request": {
+                "clientId": job.clientId,
+                "jobId": job.jobId,
+                "candidateId": job.candidateId,
 
-            "jobId":
-                job.jobId,
+                "addedOn": job.addedOn.isoformat() if job.addedOn else None,
+                "requestedTime": job.requestedTime.isoformat() if job.requestedTime else None,
+                "requestedTimezone": job.requestedTimezone,
 
-            "clientId":
-                job.clientId,
+                "scheduledTime": job.scheduledTime.isoformat() if job.scheduledTime else None,
+                "scheduledTimezone": job.scheduledTimezone,
 
-            "scheduledTime":
-                (
-                    job.scheduledTime.isoformat()
-                    if job.scheduledTime
-                    else None
-                ),
-
-            "jobDescription":
-                job.jobDescription,
-
-            "resume":
-                job.resume
+                "jobDescription": job.jobDescription,
+                "resume": job.resume
+            }
         }
 
-        logger.info(
-            "Processing Job ID=%s",
-            job.id
-        )
+        logger.info("Processing job %s", job.id)
 
         response = http_client.post(
             settings.DOGRAH_API_URL,
@@ -272,48 +219,23 @@ def process_interview(
         response.raise_for_status()
 
         job.status = JobStatus.COMPLETED
-
         db.commit()
 
-        logger.info(
-            "Successfully completed Job ID=%s",
-            job.id
-        )
+        logger.info("Completed job %s", job.id)
 
     except httpx.HTTPError as exc:
 
         db.rollback()
 
-        current_retry = (
-            self.request.retries
-        )
+        current_retry = self.request.retries
 
-        job = (
-            db.query(Job)
-            .filter(
-                Job.id == job_id
-            )
-            .first()
-        )
+        job = db.query(Job).filter(Job.id == job_id).first()
 
         if job:
+            job.retry_count = current_retry + 1
 
-            job.retry_count = (
-                current_retry + 1
-            )
-
-            if (
-                current_retry >=
-                self.max_retries
-            ):
-                job.status = (
-                    JobStatus.FAILED
-                )
-
-                logger.error(
-                    "Job %s failed after retries",
-                    job.id
-                )
+            if current_retry >= self.max_retries:
+                job.status = JobStatus.FAILED
 
             db.commit()
 
@@ -323,25 +245,13 @@ def process_interview(
 
         db.rollback()
 
-        job = (
-            db.query(Job)
-            .filter(
-                Job.id == job_id
-            )
-            .first()
-        )
+        job = db.query(Job).filter(Job.id == job_id).first()
 
         if job:
-            job.status = (
-                JobStatus.FAILED
-            )
-
+            job.status = JobStatus.FAILED
             db.commit()
 
-        logger.exception(
-            "Fatal error processing job %s",
-            job_id
-        )
+        logger.exception("Fatal error processing job %s", job_id)
 
     finally:
         db.close()
